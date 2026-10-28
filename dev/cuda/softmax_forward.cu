@@ -143,6 +143,12 @@ __global__ void softmax_forward_kernel2(float* out, const float* inp, int N, int
 
 __global__ void softmax_forward_kernel3(float* out, const float* inp, int N, int C) {
     // one warp per row
+    // kernel must use block size of 32
+    max_val = -INFINITY;
+    for (int i = 0; i < C; i += blockDim.x) {
+        max_val = fmaxf(max_val, x[i]);
+    }
+
 }
 
 //---------------------------------------------------------------------------------------
