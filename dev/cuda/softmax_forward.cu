@@ -141,14 +141,52 @@ __global__ void softmax_forward_kernel2(float* out, const float* inp, int N, int
     }
 }
 
+__device__ float warpReduceSum(float val){
+    for (int offset = 16; offset > 0; offset /= 2) {
+        val += __shfl_xor_sync(0xFFFFFFFF, val, offset);
+    }
+    return val;
+}
+
+__device__ float warpReduceMax(float val){
+    for (int offset = 16; offset > 0; offset /= 2) {
+        val = fmaxf(val, __shfl_down_sync(0xFFFFFFFF, val, offset));
+    }
+    return val;
+}
+
 __global__ void softmax_forward_kernel3(float* out, const float* inp, int N, int C) {
     // one warp per row
     // kernel must use block size of 32
-    max_val = -INFINITY;
-    for (int i = 0; i < C; i += blockDim.x) {
+    int idx = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* x = inp + idx * C;
+
+    float max_val = -INFINITY;
+    for (int i = tid; i < C; i += blockDim.x) {
         max_val = fmaxf(max_val, x[i]);
     }
+    max_val = warpReduceMax(max_val);
 
+    // broadcast maxval within the warp
+    float offset = __shfl_sync(0xFFFFFFFF, max_val, 0);
+
+    for (int i = tid; i < C; i += blockDim.x) {
+        out[idx * C + i] = expf(x[i] - offset);
+    }
+
+    x = out + idx * C;
+    float sumval = 0.0f;
+    for (int i = tid; i < C; i += blockDim.x) {
+        sumval += x[i];
+    }
+    // __shfl_xor_sync is bidirectional so no need to broadcast sumval value after this operation
+    sumval = warpReduceSum(sumval);
+
+    // divide input values by the sum
+    for (int i = tid; i < C; i += blockDim.x) {
+         out[idx * C + i] = x[i] / sumval;
+    }
 }
 
 //---------------------------------------------------------------------------------------
@@ -156,7 +194,7 @@ __global__ void softmax_forward_kernel3(float* out, const float* inp, int N, int
 // kernel launcher
 void softmax_forward1(float* out, const float* inp, int N, int C, const int block_size) {
     // one thread per row
-    int grid_size = ceil_div(N, block_size)
+    int grid_size = ceil_div(N, block_size);
     softmax_forward_kernel1<<<grid_size, block_size>>>(out, inp, N, C);
     cudaCheck(cudaGetLastError());
 }
@@ -166,6 +204,16 @@ void softmax_forward2(float* out, const float* inp, int N, int C, const int bloc
     int grid_size = N;
     size_t shared_mem_size = block_size * sizeof(float);
     softmax_forward_kernel2<<<grid_size, block_size, shared_mem_size>>>(out, inp, N, C);
+    cudaCheck(cudaGetLastError());
+}
+
+void softmax_forward3(float* out, const float* inp, int N, int C, int block_size) {
+    // one warp per row, block_size forced to 32
+    block_size = 32;
+    int grid_size = N;
+    // size_t shared_mem_size = block_size * sizeof(float);
+    softmax_forward_kernel3<<<grid_size, block_size>>>(out, inp, N, C);
+    cudaCheck(cudaGetLastError());
 }
 
 // kernel version dispatch
@@ -176,6 +224,9 @@ void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C,
             break;
         case 2:
             softmax_forward2(out, inp, N, C, block_size);
+            break;
+        case 3:
+            softmax_forward3(out, inp, N, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
@@ -264,13 +315,11 @@ int main(int argc, char** argv) {
 
         // napkin math: read inp twice (max, exp), write out, then read + write out (normalize)
         // kernel 2 does 6 passes
-        long memory_ops = (long)N * 5 * sizeof(float);
-        float memory_bandwidth = memory_ops / elapsed_time / 1e6;
+        // long memory_ops = (long)N * 5 * sizeof(float);
+        // float memory_bandwidth = memory_ops / elapsed_time / 1e6;
 
-        printf("block_size %4d | time %.4f ms | bandwidth %.2f GB/s\n", block_size, elapsed_time, memory_bandwidth);
+        printf("block_size %4d | time %.4f ms | per token %.2f µs\n", block_size, elapsed_time, elapsed_time * 1'000 / (B*T));
     }
-
-
 
 
     cudaCheck(cudaFree(d_out));
@@ -281,5 +330,4 @@ int main(int argc, char** argv) {
     free(outliers);
     return 0;
 
-    
 }
