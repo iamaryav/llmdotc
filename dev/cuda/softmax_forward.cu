@@ -142,6 +142,7 @@ __global__ void softmax_forward_kernel2(float* out, const float* inp, int N, int
 }
 
 __device__ float warpReduceSum(float val){
+    // intra warp reduction
     for (int offset = 16; offset > 0; offset /= 2) {
         val += __shfl_xor_sync(0xFFFFFFFF, val, offset);
     }
@@ -149,6 +150,7 @@ __device__ float warpReduceSum(float val){
 }
 
 __device__ float warpReduceMax(float val){
+    // intra warp reduction
     for (int offset = 16; offset > 0; offset /= 2) {
         val = fmaxf(val, __shfl_down_sync(0xFFFFFFFF, val, offset));
     }
@@ -189,6 +191,98 @@ __global__ void softmax_forward_kernel3(float* out, const float* inp, int N, int
     }
 }
 
+__global__ void softmax_forward_kernel4(float* out, const float* inp, int N, int C) {
+
+    // more than one warp per row
+    extern __shared__ float shared[]; // shared memory for inter warp reduction
+    int idx = blockIdx.x; // block index inside grid
+    int tid = threadIdx.x; // thread number in a block
+    int warp_id = threadIdx.x / 32; // warp index within block
+    int lane_id = threadIdx.x % 32; // thread index within a warp
+
+    // Number of warps per block
+    // blocDim.x == block_size
+    int warps_per_block = blockDim.x / 32;
+
+    // renaming it for clarity of uses
+    float* max_or_sum_storage = shared;
+
+    // number of rows = N, C is the no of column in each row
+    // one row of inp[idx, :] of shape (C,)
+    // idx * C jump each row for next row
+    const float* x = inp + idx * C;
+
+    // first thread coarsening by directly accessing global memory in series
+    float maxval = -INFINITY;
+    for (int i = tid; i < C; i += blockDim.x) {
+        maxval = fmaxf(maxval, x[i]);
+    }
+    // within warp reduction for maxval
+    maxval = warpReduceMax(maxval);
+
+    // 0th thread of each warp writes the maxval of that warp to shared memory
+    if (lane_id == 0) {
+        max_or_sum_storage[warp_id] = maxval;
+    }
+    __syncthreads();
+
+    // 0th thread of the block reduces the max values in shared memory i.e. across warps
+
+    if (tid == 0) {
+        float val = max_or_sum_storage[tid];
+
+        for (int i = 1; i < warps_per_block; i++) {
+            val = fmaxf(val, max_or_sum_storage[i]);
+        }
+        // final max for a block_dim is stored in first position
+        max_or_sum_storage[0] = val;
+    }
+    __syncthreads();
+
+    float offset = max_or_sum_storage[0];
+    __syncthreads(); // all threads must read offset before shared[0] is reused for sums
+
+    // compute the expf and write the result to global memory
+    for (int i = tid; i < C; i += blockDim.x) {
+        out[idx * C + i] = expf(x[i] - offset);
+    }
+
+    // step 2: sum all the values and divide by the sum
+    // thread coarsening for sum
+    x = out + idx * C;
+    float sumval = 0.0f;
+    for (int i = tid; i < C; i += blockDim.x) {
+        sumval += x[i];
+    }
+    // with in warp reduction sum val
+    sumval = warpReduceSum(sumval);
+
+    // write sum val to shared memory
+    if (lane_id == 0) {
+        max_or_sum_storage[warp_id] = sumval;
+    }
+    // sync all threads in the block
+    __syncthreads();
+
+    // inter-thread reduction of shum
+    if (tid == 0) {
+        float val = max_or_sum_storage[0];
+        for (int i = 1; i < warps_per_block; i++) {
+            val += max_or_sum_storage[i];
+        }
+        max_or_sum_storage[0] = val;
+    }
+
+    __syncthreads();
+    // broadcasting the sum to all threads
+    float sum = max_or_sum_storage[0];
+
+    // divide the whole row by the sum
+    for (int i = tid; i < C; i += blockDim.x) {
+        out[idx * C + i] = x[i] / sum;
+    }
+}
+
 //---------------------------------------------------------------------------------------
 
 // kernel launcher
@@ -216,6 +310,14 @@ void softmax_forward3(float* out, const float* inp, int N, int C, int block_size
     cudaCheck(cudaGetLastError());
 }
 
+void softmax_forward4(float* out, const float* inp, int N, int C, int block_size) {
+    // one block per row, one shared float per warp
+    int grid_size = N;
+    size_t shared_mem_size = (block_size / 32) * sizeof(float);
+    softmax_forward_kernel4<<<grid_size, block_size, shared_mem_size>>>(out, inp, N, C);
+    cudaCheck(cudaGetLastError());
+}
+
 // kernel version dispatch
 void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C, int block_size) {
     switch (kernel_num) {
@@ -227,6 +329,9 @@ void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C,
             break;
         case 3:
             softmax_forward3(out, inp, N, C, block_size);
+            break;
+        case 4:
+            softmax_forward4(out, inp, N, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
