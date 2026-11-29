@@ -283,6 +283,39 @@ __global__ void softmax_forward_kernel4(float* out, const float* inp, int N, int
     }
 }
 
+__global__ void softmax_forward_online_kernel1(float* out, const float* inp, const int N, const int C) {
+    // N -> (B * T) number of rows
+    // C -> number of columns per row
+    // in this naive kernel thread per row
+    //
+
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < N) {
+        const float* inp_row = inp + i * C;
+        float* out_row = out + i * C;
+
+        float max_val = -INFINITY;
+        double sum = 0.0; // double: float loses precision over ~50k sequential adds
+        for (int j = 0; j < C; j++) {
+            float prev_max_val = max_val;
+            float cur_val = inp_row[j];
+            if (cur_val > max_val){
+                max_val = cur_val;
+                sum = sum * expf(prev_max_val - max_val) + expf(cur_val - max_val);
+            } else{
+                sum += expf(cur_val - max_val);
+            }
+        }
+
+        for (int j = 0; j < C; j++) {
+            out_row[j] = expf(inp_row[j] - max_val) / (float)sum;
+        }
+
+    }
+
+
+}
+
 //---------------------------------------------------------------------------------------
 
 // kernel launcher
@@ -318,6 +351,12 @@ void softmax_forward4(float* out, const float* inp, int N, int C, int block_size
     cudaCheck(cudaGetLastError());
 }
 
+void softmax_forward_online1(float* out, const float* inp, int N, int C, int block_size) {
+    // one thread per row, single pass max/sum
+    int grid_size = ceil_div(N, block_size);
+    softmax_forward_online_kernel1<<<grid_size, block_size>>> (out, inp, N, C);
+}
+
 // kernel version dispatch
 void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C, int block_size) {
     switch (kernel_num) {
@@ -332,6 +371,9 @@ void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C,
             break;
         case 4:
             softmax_forward4(out, inp, N, C, block_size);
+            break;
+        case 5:
+            softmax_forward_online1(out, inp, N, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
