@@ -310,10 +310,11 @@ __global__ void softmax_forward_online_kernel1(float* out, const float* inp, con
         for (int j = 0; j < C; j++) {
             out_row[j] = expf(inp_row[j] - max_val) / (float)sum;
         }
-
     }
+}
 
-
+__global__ void softmax_forward_online_kernel2(float* out, const float* inp, const int N, const int C) {
+    // a warp per block
 }
 
 //---------------------------------------------------------------------------------------
