@@ -1,4 +1,6 @@
 #include <assert.h>
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
 #include "common.h"
 
 //---------------------------------------------------------------------------------------
@@ -313,8 +315,58 @@ __global__ void softmax_forward_online_kernel1(float* out, const float* inp, con
     }
 }
 
+struct __align__(8) SumMax
+{
+    float maxval;
+    float sum;
+};
+
+__device__ __forceinline__ SumMax reduce_sum_max_op(SumMax a, SumMax b) {
+    bool a_bigger = (a.maxval > b.maxval);
+    SumMax bigger_m = a_bigger ? a : b;
+    SumMax smaller_m = a_bigger ? b : a;
+
+    SumMax res;
+    res.maxval = bigger_m.maxval;
+    res.sum = bigger_m.sum + smaller_m.sum * expf(smaller_m.maxval - bigger_m.maxval);
+    return res;
+}
+
 __global__ void softmax_forward_online_kernel2(float* out, const float* inp, const int N, const int C) {
     // a warp per block
+    // one warp per row
+
+    namespace cg = cooperative_groups;
+    cg::thread_block block = cg::this_thread_block(); // handle to current thread block
+    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block); // split current thread block into 32 thread warp
+    int idx = blockIdx.x * warp.meta_group_size() + warp.meta_group_rank();
+
+    if (idx >= N) {
+        return;
+    }
+
+    // base address for the input row that current thread will be working on
+    const float* x = inp + idx * C;
+
+    // base case for the reduction
+    SumMax sm_partial;
+    sm_partial.maxval = -INFINITY;
+    sm_partial.sum = 0.0f;
+
+    // thread coarsening by directly accessing global memory in series
+    for (int i = warp.thread_rank(); i < C; i += warp.size()) {
+        sm_partial = reduce_sum_max_op(sm_partial, {x[i], 1.0f});
+    }
+
+    // reduction
+    SumMax sm_total = cg::reduce(warp, sm_partial, reduce_sum_max_op);
+
+    // divide the whole row by sum
+
+    for (int i = warp.thread_rank(); i < C; i += warp.size()) {
+        // out[idx * C + i] = expf(x[i] - sm_total.maxval) / sm_total.sum;
+        __stcs(out + idx * C + i, expf(x[i] - sm_total.maxval) / sm_total.sum);
+    }
 }
 
 //---------------------------------------------------------------------------------------
@@ -358,6 +410,15 @@ void softmax_forward_online1(float* out, const float* inp, int N, int C, int blo
     softmax_forward_online_kernel1<<<grid_size, block_size>>> (out, inp, N, C);
 }
 
+void softmax_forward_online2(float* out, const float* inp, int N, int C, int block_size) {
+    // one warp per row, block_size/32 rows per block
+    //int grid_size = ceil_div(N * 32, block_size);
+    //number of threads divided by block size 
+    int grid_size = ceil_div(N * 32, block_size);
+    softmax_forward_online_kernel2<<<grid_size, block_size>>>(out, inp, N, C);
+    cudaCheck(cudaGetLastError());
+}
+
 // kernel version dispatch
 void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C, int block_size) {
     switch (kernel_num) {
@@ -375,6 +436,9 @@ void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C,
             break;
         case 5:
             softmax_forward_online1(out, inp, N, C, block_size);
+            break;
+        case 6:
+            softmax_forward_online2(out, inp, N, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
