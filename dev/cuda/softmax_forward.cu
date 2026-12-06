@@ -369,6 +369,36 @@ __global__ void softmax_forward_online_kernel2(float* out, const float* inp, con
     }
 }
 
+__global__ void softmax_forward_kernel7 (float* out, const float* inp, int N, int C) {
+    // out - (N, C)
+    // inp - (N, C)
+
+    const int UNROLL_FACTOR = 8;
+    const int warps_per_block = blockDim.x / 32;
+
+    extern __shared__ float shared[];
+    int idx = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp_id = tid / 32; // warp index with in a block
+    int lane_id = threadIdx.x % 32; // thread id with in a block
+
+    // size for shared 2 * warps_per_block
+    float* maxvals = shared;
+    float* sumvals = &shared[warps_per_block];
+    
+    if (tid >= C) {
+        maxvals[warp_id] = -INFINITY;
+        sumvals[warp_id] = 0.0f;
+        return;
+    }
+
+
+
+
+
+}
+
+
 //---------------------------------------------------------------------------------------
 
 // kernel launcher
