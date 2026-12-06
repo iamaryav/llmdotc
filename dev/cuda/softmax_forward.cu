@@ -1,3 +1,34 @@
+/*
+Kernels for softmax forward pass.
+
+Compile example:
+nvcc -O3 --use_fast_math -lcublas -lcublasLt softmax_forward.cu -o softmax_forward
+
+version 1 is naive port from CPU code to GPU, one thread per row
+./softmax_forward 1
+
+version 2 is one block per row, shared memory reductions for max and sum
+./softmax_forward 2
+
+version 3 is one warp per row, warp shuffle reductions
+./softmax_forward 3
+
+version 4 is one block per row, warp shuffles + shared memory across warps
+./softmax_forward 4
+
+version 5 is online softmax, one thread per row, single pass max/sum
+./softmax_forward 5
+
+version 6 is online softmax, one warp per row, cooperative groups reduce
+./softmax_forward 6
+
+version 7 is one block per row, unrolled loads with thread coarsening
+./softmax_forward 7
+
+version 8 is online softmax, one warp per row, manual warp shuffle reduce
+./softmax_forward 8
+*/
+
 #include <assert.h>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
