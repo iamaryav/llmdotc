@@ -481,6 +481,59 @@ __global__ void softmax_forward_kernel7 (float* out, const float* inp, int N, in
     }
 }
 
+__global__ void softmax_forward_kernel8 (float* out, const float* inp, int N, int C) {
+    // online softmax reduces loops from 3 to 2
+    // calculates sumval and maxval in one loop
+    // one warp per row
+    
+    const int warps_per_block = blockDim.x / warpSize;
+    int warp_id = threadIdx.x / warpSize;
+    int lane_id = threadIdx.x % warpSize;
+    // one warp per row
+    int row = blockIdx.x * warps_per_block + warp_id;
+    
+    if (row >= N) {
+        return;
+    }
+
+    const float* x = inp + row * C;
+    float* y = out + row * C;
+
+    // calculate maxval and sumval in one loop
+    float maxval = -INFINITY;
+    float sumval = 0.0f;
+    float bigger;
+    for(int i = lane_id; i < C; i += warpSize) {
+        bigger = fmaxf(maxval, x[i]);
+        sumval = sumval * expf(maxval - bigger) + expf(x[i] - bigger);
+        maxval = bigger;
+    }
+
+    float offset_maxval, offset_sumval;
+    for (int offset = warpSize / 2; offset > 0; offset >>= 1) {
+        __syncwarp();
+        offset_maxval = __shfl_down_sync(0xFFFFFFFF, maxval, offset);
+        offset_sumval = __shfl_down_sync(0xFFFFFFFF, sumval, offset);
+        if (offset_maxval > maxval) {
+            sumval *= expf(maxval - offset_maxval);
+            maxval = offset_maxval;
+        } else {
+            offset_sumval *= expf(offset_maxval - maxval);
+        }
+        sumval += offset_sumval;
+    }
+
+    // sync the warps wised maxval and sumval
+    // which are also the maxval and sumval of one row in C
+
+    maxval = __shfl_sync(0xFFFFFFFF, maxval, 0);
+    sumval = __shfl_sync(0xFFFFFFFF, sumval, 0);
+
+    for (int i = lane_id; i < C; i += warpSize) {
+        y[i] = expf(x[i] - maxval) / sumval;
+    }
+}
+
 
 //---------------------------------------------------------------------------------------
 
@@ -540,6 +593,15 @@ void softmax_forward7(float* out, const float* inp, int N, int C, int block_size
     cudaCheck(cudaGetLastError());
 }
 
+void softmax_forward_online8(float* out, const float* inp, int N, int C, int block_size) {
+    // one warp per row, block_size/32 rows per block
+    //int grid_size = ceil_div(N * 32, block_size);
+    //number of threads divided by block size 
+    const int grid_size = ceil_div(N * 32, block_size);
+    softmax_forward_kernel8<<<grid_size, block_size>>>(out, inp, N, C);
+    cudaCheck(cudaGetLastError());
+}
+
 // kernel version dispatch
 void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C, int block_size) {
     switch (kernel_num) {
@@ -563,6 +625,9 @@ void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C,
             break;
         case 7:
             softmax_forward7(out, inp, N, C, block_size);
+            break;
+        case 8:
+            softmax_forward_online8(out, inp, N, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
