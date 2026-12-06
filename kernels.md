@@ -20,7 +20,7 @@ residual_forward.cu -> gelu_forward.cu -> gelu_backward.cu -> adamw.cu -> crosse
 - [ ] encoder_forward.cu
 - [ ] layernorm_forward.cu
 - [ ] matmul_forward.cu
-- [ ] softmax_forward.cu
+- [x] softmax_forward.cu
 - [ ] attention_forward.cu
 - [ ] trimat_forward.cu
 - [x] crossentropy_forward.cu
