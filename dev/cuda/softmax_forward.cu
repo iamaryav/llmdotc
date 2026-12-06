@@ -386,16 +386,99 @@ __global__ void softmax_forward_kernel7 (float* out, const float* inp, int N, in
     float* maxvals = shared;
     float* sumvals = &shared[warps_per_block];
     
-    if (tid >= C) {
-        maxvals[warp_id] = -INFINITY;
-        sumvals[warp_id] = 0.0f;
-        return;
+    const float* x = inp + idx * C; // start address of input row for this thread
+    // start address of output row where data will be saved for this thread
+    float* y = out + idx * C;
+
+    float maxval = -INFINITY;
+    for (int i = tid; i < C; i += blockDim.x * UNROLL_FACTOR) {
+        #pragma unroll
+        for (int u = 0; u < UNROLL_FACTOR; u++){
+            maxval = fmaxf(maxval, x[min(C - 1, i + u*blockDim.x)]);
+        }
     }
 
+    // within warp reductions for maxval
+    maxval = warpReduceMax(maxval);
 
+    // 0th thread of each warp writes the maxval of that warp to shared memory
+    if (lane_id == 0) {
+        maxvals[warp_id] = maxval;
+    }
+    __syncthreads();
 
+    // 0th thread reduces the maxvals in shared memory across warps
 
+    if (tid == 0) {
+        float val = maxvals[tid];
+        #pragma unroll
+        for (int i = 1; i < warps_per_block; i++) {
+            val = fmaxf(val, maxvals[i]);
+        }
+        // store the final max in the first position
+        maxvals[0] = val;
+    }
+    __syncthreads();
+    // broadcast the max to all threads
+    float offset = maxvals[0];
 
+    // compute expf and write the result to global memory
+    // + thread coarsening for sum
+    float sumval = 0.0f;
+    for (int i = tid; i < C; i += blockDim.x * UNROLL_FACTOR) {
+        float reg_array[UNROLL_FACTOR];
+        #pragma unroll
+        for (int u = 0; u < UNROLL_FACTOR; u++){
+            reg_array[u] = __ldcs(&x[min( C - 1, i + u*blockDim.x)]);
+        }
+
+        #pragma unroll
+        for (int u = 0; u < UNROLL_FACTOR; u++) {
+            if (i + u * blockDim.x < C) {
+                float output = expf(reg_array[u] - offset);
+                y[min(C - 1, i + u * blockDim.x)] = output; // compiler likes redundant min()
+                sumval += output; // combined into the sam loop
+            }
+        }
+    }
+
+    // calculate exp(x - max(x))
+    // sum all the values and divide by the sum
+    // within warp reduction for sumval
+    sumval = warpReduceSum(sumval);
+    if (lane_id == 0) {
+        sumvals[warp_id] = sumval;
+    }
+    __syncthreads();
+
+    // inter warp reduction of sum
+    if (tid == 0) {
+        float val = sumvals[tid];
+        #pragma unroll
+        for (int i = 1; i < warps_per_block; ++i) {
+            val += sumvals[i];
+        }
+        sumvals[0] = val;
+    }
+    __syncthreads();
+    // broadcast the sum
+    float sum = sumvals[0];
+
+    // divide teh whole row by the sum
+    for (int i = tid; i < C; i += blockDim.x * UNROLL_FACTOR) {
+        float reg_array[UNROLL_FACTOR];
+        #pragma unroll
+        for (int u = 0; u < UNROLL_FACTOR; u++) {
+            reg_array[u] = y[min(C - 1, i + u * blockDim.x)];
+        }
+        
+        #pragma unroll
+        for (int u = 0; u < UNROLL_FACTOR; u++) {
+            if ( i + u * blockDim.x < C) {
+                y[i + u * blockDim.x] = reg_array[u] / sum;
+            }
+        }
+    }
 }
 
 
@@ -449,6 +532,14 @@ void softmax_forward_online2(float* out, const float* inp, int N, int C, int blo
     cudaCheck(cudaGetLastError());
 }
 
+void softmax_forward7(float* out, const float* inp, int N, int C, int block_size) {
+    // one block per row, 2 shared floats per warp (max, sum)
+    int grid_size = N;
+    size_t shared_mem_size = 2 * block_size / 32 * sizeof(float);
+    softmax_forward_kernel7<<<grid_size, block_size, shared_mem_size>>>(out, inp, N, C);
+    cudaCheck(cudaGetLastError());
+}
+
 // kernel version dispatch
 void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C, int block_size) {
     switch (kernel_num) {
@@ -469,6 +560,9 @@ void softmax_forward(int kernel_num, float* out, const float* inp, int N, int C,
             break;
         case 6:
             softmax_forward_online2(out, inp, N, C, block_size);
+            break;
+        case 7:
+            softmax_forward7(out, inp, N, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
