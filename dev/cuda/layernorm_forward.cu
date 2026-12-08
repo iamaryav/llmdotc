@@ -45,7 +45,7 @@ void layernorm_forward_cpu(float* out, float* mean, float* rstd, const float* in
             for (int i = 0; i < C; i++) {
                 m += x[i];
             }
-            m = m/C;
+   m = m/C;
 
             //variance without any bias correction
             float v = 0.0f;
@@ -53,7 +53,7 @@ void layernorm_forward_cpu(float* out, float* mean, float* rstd, const float* in
                 float x_shift = x[i] - m;
                 v += x_shift * x_shift;
             }
-            v = v/C;
+   v = v/C;
 
             // calculated the rstd
             float s = 1.0f / sqrtf(v + eps);
@@ -64,7 +64,7 @@ void layernorm_forward_cpu(float* out, float* mean, float* rstd, const float* in
                 float o = n * weight[i] + bias[i]; // scale and shift it
                 out_bt[i] = o; // write
             }
-            // cache the mean and rsted for the backward pass later
+   // cache the mean and rsted for the backward pass later
             mean[b * T + t] = m;
             rstd[b * T + t] = s;
         }
@@ -75,31 +75,45 @@ void layernorm_forward_cpu(float* out, float* mean, float* rstd, const float* in
 // GPU kernels
 
 // naive drag and drop implementation into kernel, parallelize over B,T, loop over C
-__global__ void layernorm_forward_kernel1() {
-}
+__global__ void layernorm_forward_kernel1(float* out, float* mean, float* rstd, const float* inp, const float* weight, const float* bias, int N, int C) {
+    // naive kernel a thread per row
+    // parallelize over B, T, loop over C
+    
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    float eps = 1e-5f;
+    if (idx < N) {
+        // inp row for thread id
+        const float* x = inp + idx * C;
+        // mean
+        float m = 0.0f;
+        for (int i = 0; i < C; i++) {
+            m += x[i];
+        }
+        m = m / C;
 
-__global__ void mean_kernel() {
-}
+        // variance without bias correction
+        float v = 0.0f;
+        for (int i = 0; i < C; i++) {
+            float x_shift = x[i] - m;
+            v += x_shift * x_shift;
+        }
+        v = v / C;
 
-__global__ void rstd_kernel() {
-}
+        // rstd
+        float s = 1.0f / sqrtf(v + eps);
 
-__global__ void normalization_kernel() {
-}
+        // output position out[idx:]
+        float* y = out + idx * C;
+        for (int i = 0; i < C; i++) {
 
-__global__ void layernorm_forward_kernel3() {
-}
-
-// same as kernel 3 but uses var(x) == mean(x**2) - mean(x)**2
-__global__ void layernorm_forward_kernel4() {
-}
-
-// like 4, but in kernel 5 we have each block doing one row, not just a single warp
-__global__ void layernorm_forward_kernel5() {
-}
-
-// Inspired by `fused_residual_forward_kernel5` in fused_residual_forward.cu
-__global__ void layernorm_forward_kernel6() {
+             float n = (s * (x[i] - m)); // normalization
+             float o = n * weight[i] + bias[i]; // scale and shift
+             y[i] = o; //write
+        }
+        // cache mean and rstd for the backward pass
+        mean[idx] = m;
+        rstd[idx] = s;
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -115,82 +129,6 @@ void layernorm_forward1(float* out, float* mean, float* rstd,
     cudaCheck(cudaGetLastError());
 }
 
-void layernorm_forward2(float* out, float* mean, float* rstd,
-                       const float* inp, const float* weight, const float* bias,
-                       int B, int T, int C,
-                       const int block_size) {
-    int N = B * T;
-    // in mean and rstd, threads cooperate within blocks via reductions
-    mean_kernel<<<N, block_size, block_size * sizeof(float)>>>(mean, inp, N, C, block_size);
-    cudaCheck(cudaGetLastError());
-    rstd_kernel<<<N, block_size, block_size * sizeof(float)>>>(rstd, inp, mean, N, C, block_size);
-    cudaCheck(cudaGetLastError());
-    // in the normalization, everything just gets flattened out
-    const int block_size2 = 256;
-    const int grid_size = ceil_div(B * T * C, block_size2);
-    normalization_kernel<<<grid_size, block_size2>>>(out, inp, mean, rstd, weight, bias, B, T, C);
-    cudaCheck(cudaGetLastError());
-}
-
-void layernorm_forward3(float* out, float* mean, float* rstd,
-                       const float* inp, const float* weight, const float* bias,
-                       int B, int T, int C,
-                       const int block_size) {
-    assert(block_size % 32 == 0);
-    const int N = B * T;
-    const int grid_size = ceil_div(N * 32, block_size);
-    layernorm_forward_kernel3<<<grid_size, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
-    cudaCheck(cudaGetLastError());
-}
-
-void layernorm_forward4(float* out, float* mean, float* rstd,
-                       const float* inp, const float* weight, const float* bias,
-                       int B, int T, int C,
-                       const int block_size) {
-    assert(block_size % 32 == 0);
-    const int N = B * T;
-    const int grid_size = ceil_div(N * 32, block_size);
-    layernorm_forward_kernel4<<<grid_size, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
-    cudaCheck(cudaGetLastError());
-}
-
-void layernorm_forward5(float* out, float* mean, float* rstd,
-                       const float* inp, const float* weight, const float* bias,
-                       int B, int T, int C,
-                       const int block_size) {
-    assert(block_size % 32 == 0);
-    assert(block_size <= 1024);
-    const int N = B * T;
-    const int grid_size = N;
-    layernorm_forward_kernel5<<<grid_size, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
-    cudaCheck(cudaGetLastError());
-}
-
-void layernorm_forward6(float* out, float* mean, float* rstd,
-                       const float* inp, const float* weight, const float* bias,
-                       int B, int T, int C,
-                       int block_size) {
-    assert(block_size % 32 == 0);
-    const int N = B * T;
-    int block_y = block_size / WARP_SIZE;
-    const int grid_size = ceil_div(N, block_y);
-    size_t smem = (2 + block_y) * C * sizeof(float);
-
-    // in order to use more than 48 KiB of smem, need to call cudaFuncSetAttribute
-    // this may fail, in which case we fall back to the smem free implementation.
-    cudaCheck(cudaGetLastError());
-    auto status = cudaFuncSetAttribute(layernorm_forward_kernel6, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    cudaGetLastError();
-    if (status == cudaSuccess) {
-        layernorm_forward_kernel6<<<grid_size, dim3(32, block_y), smem>>>(out, mean, rstd, inp, weight, bias, N, C);
-    } else {
-        const int grid_size = N;
-        // fall back to the version without shared memory
-        layernorm_forward_kernel5<<<grid_size, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
-    }
-    cudaCheck(cudaGetLastError());
-}
-
 // kernel version dispatch
 void layernorm_forward(int kernel_num,
                     float* out, float* mean, float* rstd,
@@ -200,21 +138,6 @@ void layernorm_forward(int kernel_num,
     switch (kernel_num) {
         case 1:
             layernorm_forward1(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
-            break;
-        case 2:
-            layernorm_forward2(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
-            break;
-        case 3:
-            layernorm_forward3(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
-            break;
-        case 4:
-            layernorm_forward4(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
-            break;
-        case 5:
-            layernorm_forward5(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
-            break;
-        case 6:
-            layernorm_forward6(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
