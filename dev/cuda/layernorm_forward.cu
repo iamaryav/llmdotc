@@ -116,6 +116,16 @@ __global__ void layernorm_forward_kernel1(float* out, float* mean, float* rstd, 
     }
 }
 
+__global__ void mean_kernel(float* mean, const float* inp, int N, int C, int block_size) {
+    extern __shared__ float shared[];
+    int idx = blockIdx.x; // a block per row [0, B*T]
+    int tid = threadIdx.x; // range [0, block_size)
+    // inp
+    const float* x = inp + idx * C;
+    // thread coarsening
+
+}
+
 // ----------------------------------------------------------------------------
 // kernel launcher
 
