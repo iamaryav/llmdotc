@@ -943,7 +943,7 @@ void gpt_save(GPT* model, const char* path) {
     free(cpu);
 }
 
-// random init like gpt.py _init_weights: N(0, 0.02) for embedding and linear weights, LayerNorm w=1 b=0
+// random init like gpt.py: N(0, 0.02) for embedding and linear weights, down_proj N(0, 0.02/sqrt(2L)), LayerNorm w=1 b=0
 uint64_t rng_state = 1337;
 float randn_cpu() {
     // xorshift64* -> two uniforms -> Box-Muller
@@ -963,8 +963,9 @@ void gpt_build_from_random(GPT* model, GPTConfig config) {
     for (int i = 0; i < NUM_PARAMETER_TENSORS; i++) {
         bool is_ln_weight = (i == 1 || i == 5);
         bool is_ln_bias = (i == 2 || i == 6);
+        float std = (i == 8) ? 0.02f / sqrtf(2.0f * config.num_layers) : 0.02f; // fcprojw = down_proj
         for (size_t j = 0; j < model->param_sizes[i]; j++) {
-            cpu[off + j] = is_ln_weight ? 1.0f : is_ln_bias ? 0.0f : 0.02f * randn_cpu();
+            cpu[off + j] = is_ln_weight ? 1.0f : is_ln_bias ? 0.0f : std * randn_cpu();
         }
         off += model->param_sizes[i];
     }
@@ -1431,7 +1432,7 @@ int config_from_descriptor(GPTConfig* c, const char* d) {
     c->vocab_size = 50257;
     c->padded_vocab_size = 50304;
     c->num_kv_heads = 2;
-    c->sliding_window = 512; // gpt.py GPTConfig.sliding_window = 2048 // 4
+    c->sliding_window = c->max_seq_len / 4; // gpt.py default: max_seq_len // 4
     if (strcmp(d, "d4") == 0)       { c->num_layers = 4;  c->num_heads = 6;  c->channels = 384; }
     else if (strcmp(d, "d6") == 0)  { c->num_layers = 6;  c->num_heads = 6;  c->channels = 384; }
     else if (strcmp(d, "d12") == 0) { c->num_layers = 12; c->num_heads = 12; c->channels = 768; }
