@@ -17,8 +17,11 @@ version 4 uses a more clever way to estimate variance, var(x) = mean(x**2) - mea
           (allowing us to do a single pass over x on load)
 ./layernorm_forward 4
 
-verstion 5 allocates blocks per row instead of warps per row, same alg as 4 otherwise
+version 5 allocates blocks per row instead of warps per row, same alg as 4 otherwise
 ./layernorm_forward 5
+
+version 6 is warp per row, caches weight/bias/row in shared memory and uses 128-bit loads/stores
+./layernorm_forward 6
 */
 
 #include <stdio.h>
@@ -265,6 +268,141 @@ __global__ void layernorm_forward_kernel4(float* __restrict__ out, float* __rest
     }
 }
 
+// kernel 5: block per row, single pass E[x], E[x^2]; warp reduce then reduce across warps in shared mem
+__global__ void layernorm_forward_kernel5(float* __restrict__ out, float* __restrict__ mean, float* __restrict__ rstd,
+                                          const float* __restrict__ inp, const float* __restrict__ weight,
+                                          const float* __restrict__ bias, int N, int C) {
+    namespace cg = cooperative_groups;
+    cg::thread_block block = cg::this_thread_block();
+    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
+    __shared__ float shared_sum[32];  // per-warp partial sum(x), max 32 warps/block
+    __shared__ float shared_sum2[32]; // per-warp partial sum(x^2)
+    int num_warps = blockDim.x / 32;
+    int warp_id = threadIdx.x / 32;
+    int lane_id = threadIdx.x % 32;
+    int idx = blockIdx.x; // block per row
+    const float* x = inp + idx * C;
+
+    // block-strided accumulation of sum(x) and sum(x^2)
+    float thread_sum = 0.0f;
+    float thread_sum2 = 0.0f;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        float xi = x[i];
+        thread_sum += xi;
+        thread_sum2 += xi * xi;
+    }
+    // reduce within each warp
+    float warp_sum = cg::reduce(warp, thread_sum, cg::plus<float>{});
+    float warp_sum2 = cg::reduce(warp, thread_sum2, cg::plus<float>{});
+    if (lane_id == 0) {
+        shared_sum[warp_id] = warp_sum;
+        shared_sum2[warp_id] = warp_sum2;
+    }
+    __syncthreads();
+    // every warp reduces the per-warp partials (avoids a broadcast step)
+    warp_sum = (lane_id < num_warps) ? shared_sum[lane_id] : 0.0f;
+    warp_sum2 = (lane_id < num_warps) ? shared_sum2[lane_id] : 0.0f;
+    float block_sum = cg::reduce(warp, warp_sum, cg::plus<float>{});
+    float block_sum2 = cg::reduce(warp, warp_sum2, cg::plus<float>{});
+
+    block_sum /= C;  // E[x]
+    block_sum2 /= C; // E[x^2]
+    float m = block_sum;
+    float var = block_sum2 - m * m;
+    float s = rsqrtf(var + 1e-5f);
+
+    if (threadIdx.x == 0 && mean != nullptr) {
+        __stcs(mean + idx, m);
+    }
+    if (threadIdx.x == 0 && rstd != nullptr) {
+        __stcs(rstd + idx, s);
+    }
+
+    // normalize, scale, shift
+    float* o = out + idx * C;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        float n = s * (__ldcs(x + i) - m);
+        __stcs(o + i, n * weight[i] + bias[i]);
+    }
+}
+
+// warp-level sum via butterfly shuffles
+__device__ float warpReduceSum(float val) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        val += __shfl_xor_sync(0xFFFFFFFF, val, offset);
+    }
+    return val;
+}
+
+// kernel 6: warp per row (blockDim = 32 x block_y), weight/bias/row cached in shared mem, 128-bit loads/stores
+__global__ void layernorm_forward_kernel6(float* __restrict__ out, float* __restrict__ mean, float* __restrict__ rstd,
+                                          const float* __restrict__ inp, const float* __restrict__ weight,
+                                          const float* __restrict__ bias, int N, int C) {
+    assert(blockDim.x == 32);
+    // smem layout: [weight C][bias C][row cache C per warp]
+    extern __shared__ char params[];
+    f128* s_weight = reinterpret_cast<f128*>(params);
+    f128* s_bias = reinterpret_cast<f128*>(params) + (C / f128::size);
+    f128* s_in = reinterpret_cast<f128*>(params) + ((2 + threadIdx.y) * C / f128::size); // this warp's row
+
+    // whole block loads weight/bias before any thread exits
+    int sidx = (threadIdx.x + 32 * threadIdx.y) * f128::size;
+    for (int i = sidx; i < C; i += blockDim.y * 32 * f128::size) {
+        s_weight[i / f128::size] = load128(weight + i);
+        s_bias[i / f128::size] = load128(bias + i);
+    }
+    __syncthreads();
+
+    int idx = blockIdx.x * blockDim.y + threadIdx.y; // row handled by this warp
+    if (idx >= N) return;
+    inp += idx * C;
+    out += idx * C;
+
+    // pass 1: read row once from global (streaming), cache in smem, sum
+    float sum = 0.0f;
+    for (int c = threadIdx.x * f128::size; c < C; c += 32 * f128::size) {
+        f128 in_data = load128cs(inp + c);
+        for (int k = 0; k < f128::size; k++) {
+            sum += in_data[k];
+        }
+        s_in[c / f128::size] = in_data;
+    }
+    sum = warpReduceSum(sum);
+    float m = sum / C;
+
+    // pass 2: exact variance from smem copy, no extra global read
+    float v = 0.0f;
+    for (int c = threadIdx.x * f128::size; c < C; c += 32 * f128::size) {
+        f128 in_data = s_in[c / f128::size];
+        for (int k = 0; k < f128::size; k++) {
+            float d = in_data[k] - m;
+            v += d * d;
+        }
+    }
+    v = warpReduceSum(v) / C;
+    float s = rsqrtf(v + 1e-5f);
+
+    // pass 3: normalize, scale, shift, vectorized streaming store
+    for (int c = threadIdx.x * f128::size; c < C; c += 32 * f128::size) {
+        f128 in_data = s_in[c / f128::size];
+        f128 w = s_weight[c / f128::size];
+        f128 b = s_bias[c / f128::size];
+        f128 out_data;
+        for (int k = 0; k < f128::size; k++) {
+            float n = s * (in_data[k] - m);
+            out_data[k] = n * w[k] + b[k];
+        }
+        store128cs(out + c, out_data);
+    }
+
+    if (threadIdx.x == 0 && mean != nullptr) {
+        __stcs(mean + idx, m);
+    }
+    if (threadIdx.x == 0 && rstd != nullptr) {
+        __stcs(rstd + idx, s);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // kernel launcher
 
@@ -317,6 +455,39 @@ void layernorm_forward4(float* out, float* mean, float* rstd,
     cudaCheck(cudaGetLastError());
 }
 
+void layernorm_forward5(float* out, float* mean, float* rstd,
+                        const float* inp, const float* weight, const float* bias,
+                        int B, int T, int C,
+                        const int block_size) {
+    assert(block_size % 32 == 0);
+    assert(block_size <= 1024);
+    const int N = B * T;
+    const int grid_size = N; // block per row
+    layernorm_forward_kernel5<<<grid_size, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
+    cudaCheck(cudaGetLastError());
+}
+
+void layernorm_forward6(float* out, float* mean, float* rstd,
+                        const float* inp, const float* weight, const float* bias,
+                        int B, int T, int C,
+                        const int block_size) {
+    assert(block_size % 32 == 0);
+    assert(C % f128::size == 0); // 128-bit loads need C divisible by 4
+    const int N = B * T;
+    int block_y = block_size / 32; // warps per block
+    const int grid_size = ceil_div(N, block_y);
+    size_t smem = (2 + block_y) * C * sizeof(float);
+
+    // opt in to >48KB dynamic smem; fall back to kernel 5 if it doesn't fit
+    cudaFuncSetAttribute(layernorm_forward_kernel6, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaGetLastError(); // clear error if the attribute call failed
+    layernorm_forward_kernel6<<<grid_size, dim3(32, block_y), smem>>>(out, mean, rstd, inp, weight, bias, N, C);
+    if (cudaGetLastError() != cudaSuccess) {
+        layernorm_forward_kernel5<<<N, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
+    }
+    cudaCheck(cudaGetLastError());
+}
+
 // kernel version dispatch
 void layernorm_forward(int kernel_num,
                     float* out, float* mean, float* rstd,
@@ -335,6 +506,12 @@ void layernorm_forward(int kernel_num,
             break;
         case 4:
             layernorm_forward4(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
+            break;
+        case 5:
+            layernorm_forward5(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
+            break;
+        case 6:
+            layernorm_forward6(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
