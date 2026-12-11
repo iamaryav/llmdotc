@@ -11,22 +11,32 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 import torch._inductor.config as inductor_config
 from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import Optional
 
 
 # Training pipeline
 
+@dataclass
 class GPTConfig:
     vocab_size: int = 50304
     hidden_size: int = 768
-    intermediate_size: int = 768 * 4
+    intermediate_size: Optional[int] = None  # None -> 4 * hidden_size
     max_seq_len: int = 2048
     num_hidden_layers: int = 12
     num_attention_heads: int = 12
     num_kv_heads: int = 2
     dropout: float = 0.2
     bias: bool = False
-    sliding_window: int = max_seq_len // 4
+    sliding_window: Optional[int] = None  # None -> max_seq_len // 4
     # window_pattern: str = "SSSL"
+
+    def __post_init__(self):
+        # derived defaults follow the actual hidden_size / max_seq_len
+        if self.intermediate_size is None:
+            self.intermediate_size = 4 * self.hidden_size
+        if self.sliding_window is None:
+            self.sliding_window = self.max_seq_len // 4
 
 def norm(x):
     return F.rms_norm(x, (x.size(-1),))
@@ -75,25 +85,20 @@ class CausalSelfAttention(nn.Module):
         v = self.v_proj(x).view(batch, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
         if kv_cache:
-            if self.cached_key is None:
-                k = apply_rotary_emb(k, cos, sin, start_pos=0)
-                self.cached_key = k
-                self.cached_val = v
-                self.cache_seq_len = seq_len
-                q_start_pos = 0
-            else:
-                k = apply_rotary_emb(k, cos, sin, start_pos=self.cache_seq_len)
-                q_start_pos = self.cache_seq_len
+            q_start_pos = self.cache_seq_len  # absolute position of this chunk's first token
+            k = apply_rotary_emb(k, cos, sin, start_pos=q_start_pos)
+            if self.cached_key is not None:
                 k = torch.cat((self.cached_key, k), dim=2)
                 v = torch.cat((self.cached_val, v), dim=2)
-                self.cached_key = k[:,:,:, -self.sliding_window:]
-                self.cached_val = v[:,:,:, -self.sliding_window:]
-                self.cache_seq_len = self.cached_key.shape[2]
-                k = self.cached_key
-                v = self.cached_val
+            kv_start_pos = q_start_pos + seq_len - k.shape[2]  # absolute position of the first key
+            # keep the last sliding_window keys (seq dim 2) for the next call
+            self.cached_key = k[:, :, -self.sliding_window:]
+            self.cached_val = v[:, :, -self.sliding_window:]
+            self.cache_seq_len = q_start_pos + seq_len  # tokens seen so far, keeps growing after trimming
         else:
             k = apply_rotary_emb(k, cos, sin, start_pos=0)
             q_start_pos = 0
+            kv_start_pos = 0
 
         repeat_factor = self.num_attention_heads // self.num_kv_heads
         k = k.repeat_interleave(repeat_factor, dim=1)
@@ -106,9 +111,10 @@ class CausalSelfAttention(nn.Module):
 
         attn_wei = q @ k.transpose(-2, -1) * (k.shape[-1] ** -0.5)
         q_len, kv_len = q.shape[2], k.shape[2]
-        causal_mask = torch.tril(torch.ones(q_len, kv_len, device=q.device, dtype=torch.bool))
-        window_mask = (torch.arange(q_len, device=q.device)[:,None] - torch.arange(kv_len, device=k.device)[None, :]).abs() < self.sliding_window
-        causal_mask = causal_mask & window_mask
+        # masks on absolute positions so they also hold for cached decoding (q_len=1, kv_len=cache)
+        q_pos = q_start_pos + torch.arange(q_len, device=q.device)[:, None]
+        k_pos = kv_start_pos + torch.arange(kv_len, device=q.device)[None, :]
+        causal_mask = (k_pos <= q_pos) & (q_pos - k_pos < self.sliding_window)
         attn_wei = attn_wei.masked_fill(~causal_mask, float("-inf"))
         attn_wei = F.softmax(attn_wei, dim=-1)
         attn_wei = self.dropout(attn_wei)
@@ -162,13 +168,13 @@ class GPT(nn.Module):
         # init all weights
         self.apply(self._init_weights)
         for pn, p in self.named_parameters():
-            if pn.endswith("down_proj"):
+            if pn.endswith("down_proj.weight"):
                 torch.nn.init.normal_(p, mean=0.0, std=0.02/math.sqrt(2 * config.num_hidden_layers))
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
         # stride the channels
         if device is None:
-            device = self.embed_tokens.device
+            device = self.embed_tokens.weight.device
         channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
         inv_freq = 1.0 / (base ** (channel_range / head_dim))
 
@@ -243,7 +249,11 @@ class GPT(nn.Module):
         # precompute rotary embeddings
         head_dim = self.config.hidden_size // self.config.num_attention_heads
 
-        cos, sin = self._precompute_rotary_embeddings(self.config.max_seq_len, head_dim, device=device)
+        # cached decoding can run past max_seq_len (sliding window), so cover every position seen
+        rope_len = self.config.max_seq_len
+        if kv_cache:
+            rope_len = max(rope_len, self.layers[0].self_attn.cache_seq_len + seq_len)
+        cos, sin = self._precompute_rotary_embeddings(rope_len, head_dim, device=device)
 
         x = tok_emb
         for layer in self.layers:
@@ -261,7 +271,14 @@ class GPT(nn.Module):
 
         return logits, loss
 
+    def reset_kv_cache(self):
+        for layer in self.layers:
+            layer.self_attn.cached_key = None
+            layer.self_attn.cached_val = None
+            layer.self_attn.cache_seq_len = 0
+
     def generate(self, x, max_new_tokens=100, temp=1.0):
+        self.reset_kv_cache()  # stale cache from a previous call would shift positions
         for step in range(max_new_tokens):
             if step == 0:
                 cur_token = x[:,-self.config.max_seq_len:]
