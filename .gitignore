@@ -5,3 +5,9 @@ residual_forward
 weights/
 dev/cuda/crossentropy_softmax_backward
 encoder_forward
+llmc/gpt
+llmc/test_gpt
+gpt_test*.bin
+gpt2_tokenizer.bin
+dev/data/*/
+log*/
