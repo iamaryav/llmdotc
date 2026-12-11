@@ -18,13 +18,6 @@ MODEL_MAGIC = 20261212
 STATE_MAGIC = 20261213
 
 
-def make_config(**kw):
-    cfg = GPTConfig()  # GPTConfig has no __init__: set fields as instance attributes
-    for k, v in kw.items():
-        setattr(cfg, k, v)
-    return cfg
-
-
 def params_in_order(model):
     # same order/layout as ParameterTensors in gpt.cu, qkv and gate/up fused along the output dim
     L = model.layers
@@ -73,7 +66,7 @@ if __name__ == "__main__":
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     # small model with gpt.py's architecture; head_dim 64 as gpt.cu requires; window < T so it is exercised
-    cfg = make_config(vocab_size=50304, hidden_size=384, intermediate_size=4 * 384, max_seq_len=256,
+    cfg = GPTConfig(vocab_size=50304, hidden_size=384, intermediate_size=4 * 384, max_seq_len=256,
                       num_hidden_layers=4, num_attention_heads=6, num_kv_heads=2, dropout=0.0, sliding_window=48)
     B, T, steps, lr, wd = 4, 128, 10, 1e-4, 0.1
     model = GPT(cfg).cuda()
