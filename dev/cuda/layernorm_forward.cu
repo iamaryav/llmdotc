@@ -116,14 +116,153 @@ __global__ void layernorm_forward_kernel1(float* out, float* mean, float* rstd, 
     }
 }
 
+// kernel 2: block per row, shared mem tree reduction for mean
 __global__ void mean_kernel(float* mean, const float* inp, int N, int C, int block_size) {
     extern __shared__ float shared[];
-    int idx = blockIdx.x; // a block per row [0, B*T]
+    int idx = blockIdx.x; // a block per row [0, B*T)
     int tid = threadIdx.x; // range [0, block_size)
-    // inp
     const float* x = inp + idx * C;
-    // thread coarsening
+    // thread coarsening: each thread sums a strided slice of the row
+    float sum = 0.0f;
+    for (int i = tid; i < C; i += block_size) {
+        sum += x[i];
+    }
+    shared[tid] = sum;
+    __syncthreads();
+    // tree reduction in shared mem
+    for (int stride = block_size / 2; stride >= 1; stride /= 2) {
+        if (tid < stride) {
+            shared[tid] += shared[tid + stride];
+        }
+        __syncthreads();
+    }
+    // thread 0 writes the row mean
+    if (tid == 0) {
+        mean[idx] = shared[0] / C;
+    }
+}
 
+// kernel 2: block per row, reduce (x - mean)^2 to get rstd
+__global__ void rstd_kernel(float* rstd, const float* inp, const float* mean, int N, int C, int block_size) {
+    extern __shared__ float shared[];
+    int idx = blockIdx.x; // a block per row
+    int tid = threadIdx.x;
+    const float* x = inp + idx * C;
+    float m = mean[idx];
+    // thread coarsening over the row
+    float sum = 0.0f;
+    for (int i = tid; i < C; i += block_size) {
+        float diff = x[i] - m;
+        sum += diff * diff;
+    }
+    shared[tid] = sum;
+    __syncthreads();
+    // tree reduction in shared mem
+    for (int stride = block_size / 2; stride >= 1; stride /= 2) {
+        if (tid < stride) {
+            shared[tid] += shared[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        rstd[idx] = 1.0f / sqrtf(shared[0] / C + 1e-5f);
+    }
+}
+
+// kernel 2: one thread per element of out, normalize + scale + shift
+__global__ void normalization_kernel(float* out, const float* inp, const float* mean, const float* rstd,
+                                     const float* weight, const float* bias, int B, int T, int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x; // flat index over B*T*C
+    if (idx >= B * T * C) return;
+    int bt = idx / C; // row
+    int c = idx % C;  // channel
+    float n = (inp[idx] - mean[bt]) * rstd[bt];
+    out[idx] = n * weight[c] + bias[c];
+}
+
+// kernel 3: warp per row, cooperative groups warp reduce (two passes over x)
+__global__ void layernorm_forward_kernel3(float* __restrict__ out, float* __restrict__ mean, float* __restrict__ rstd,
+                                          const float* __restrict__ inp, const float* __restrict__ weight,
+                                          const float* __restrict__ bias, int N, int C) {
+    namespace cg = cooperative_groups;
+    cg::thread_block block = cg::this_thread_block();
+    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
+    int idx = blockIdx.x * warp.meta_group_size() + warp.meta_group_rank(); // global warp id = row
+    if (idx >= N) return;
+    const float* x = inp + idx * C;
+
+    // mean: lane-strided sum, then warp reduce via shuffles
+    float sum = 0.0f;
+    for (int i = warp.thread_rank(); i < C; i += warp.size()) {
+        sum += x[i];
+    }
+    sum = cg::reduce(warp, sum, cg::plus<float>{});
+    float m = sum / C;
+    if (warp.thread_rank() == 0 && mean != nullptr) {
+        __stcs(mean + idx, m); // streaming store, not reused soon
+    }
+
+    // rstd: second pass over x
+    sum = 0.0f;
+    for (int i = warp.thread_rank(); i < C; i += warp.size()) {
+        float diff = x[i] - m;
+        sum += diff * diff;
+    }
+    sum = cg::reduce(warp, sum, cg::plus<float>{});
+    float s = rsqrtf(sum / C + 1e-5f);
+    if (warp.thread_rank() == 0 && rstd != nullptr) {
+        __stcs(rstd + idx, s);
+    }
+
+    // normalize, scale, shift; __ldcs = read-once streaming load
+    float* o = out + idx * C;
+    for (int c = warp.thread_rank(); c < C; c += warp.size()) {
+        float n = s * (__ldcs(x + c) - m);
+        __stcs(o + c, n * weight[c] + bias[c]);
+    }
+}
+
+// kernel 4: like 3 but single pass for stats, var = E[x^2] - E[x]^2
+__global__ void layernorm_forward_kernel4(float* __restrict__ out, float* __restrict__ mean, float* __restrict__ rstd,
+                                          const float* __restrict__ inp, const float* __restrict__ weight,
+                                          const float* __restrict__ bias, int N, int C) {
+    namespace cg = cooperative_groups;
+    cg::thread_block block = cg::this_thread_block();
+    cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
+    int idx = blockIdx.x * warp.meta_group_size() + warp.meta_group_rank(); // warp per row
+    if (idx >= N) return;
+    const float* x = inp + idx * C;
+
+    // accumulate sum(x) and sum(x^2) in one read of x
+    float sum = 0.0f;
+    float sum2 = 0.0f;
+    for (int i = warp.thread_rank(); i < C; i += warp.size()) {
+        float xi = x[i];
+        sum += xi;
+        sum2 += xi * xi;
+    }
+    sum = cg::reduce(warp, sum, cg::plus<float>{});
+    sum2 = cg::reduce(warp, sum2, cg::plus<float>{});
+    sum /= C;  // E[x]
+    sum2 /= C; // E[x^2]
+
+    float m = sum;
+    float var = sum2 - sum * sum; // can lose precision if |mean| >> std
+    float s = rsqrtf(var + 1e-5f);
+
+    if (warp.thread_rank() == 0 && mean != nullptr) {
+        __stcs(mean + idx, m);
+    }
+    if (warp.thread_rank() == 0 && rstd != nullptr) {
+        __stcs(rstd + idx, s);
+    }
+
+    // normalize, scale, shift
+    float* o = out + idx * C;
+    for (int c = warp.thread_rank(); c < C; c += warp.size()) {
+        float n = s * (__ldcs(x + c) - m);
+        __stcs(o + c, n * weight[c] + bias[c]);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -139,6 +278,45 @@ void layernorm_forward1(float* out, float* mean, float* rstd,
     cudaCheck(cudaGetLastError());
 }
 
+// 3 launches: mean, rstd, then elementwise normalization
+void layernorm_forward2(float* out, float* mean, float* rstd,
+                        const float* inp, const float* weight, const float* bias,
+                        int B, int T, int C,
+                        const int block_size) {
+    int N = B * T;
+    // block per row, shared mem sized to block for reduction
+    mean_kernel<<<N, block_size, block_size * sizeof(float)>>>(mean, inp, N, C, block_size);
+    cudaCheck(cudaGetLastError());
+    rstd_kernel<<<N, block_size, block_size * sizeof(float)>>>(rstd, inp, mean, N, C, block_size);
+    cudaCheck(cudaGetLastError());
+    // thread per output element
+    const int grid_size = ceil_div(B * T * C, block_size);
+    normalization_kernel<<<grid_size, block_size>>>(out, inp, mean, rstd, weight, bias, B, T, C);
+    cudaCheck(cudaGetLastError());
+}
+
+void layernorm_forward3(float* out, float* mean, float* rstd,
+                        const float* inp, const float* weight, const float* bias,
+                        int B, int T, int C,
+                        const int block_size) {
+    assert(block_size % 32 == 0);
+    const int N = B * T;
+    const int grid_size = ceil_div(N * 32, block_size); // 32 threads (1 warp) per row
+    layernorm_forward_kernel3<<<grid_size, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
+    cudaCheck(cudaGetLastError());
+}
+
+void layernorm_forward4(float* out, float* mean, float* rstd,
+                        const float* inp, const float* weight, const float* bias,
+                        int B, int T, int C,
+                        const int block_size) {
+    assert(block_size % 32 == 0);
+    const int N = B * T;
+    const int grid_size = ceil_div(N * 32, block_size); // warp per row
+    layernorm_forward_kernel4<<<grid_size, block_size>>>(out, mean, rstd, inp, weight, bias, N, C);
+    cudaCheck(cudaGetLastError());
+}
+
 // kernel version dispatch
 void layernorm_forward(int kernel_num,
                     float* out, float* mean, float* rstd,
@@ -148,6 +326,15 @@ void layernorm_forward(int kernel_num,
     switch (kernel_num) {
         case 1:
             layernorm_forward1(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
+            break;
+        case 2:
+            layernorm_forward2(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
+            break;
+        case 3:
+            layernorm_forward3(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
+            break;
+        case 4:
+            layernorm_forward4(out, mean, rstd, inp, weight, bias, B, T, C, block_size);
             break;
         default:
             printf("Invalid kernel number\n");
