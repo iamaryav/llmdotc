@@ -1,13 +1,19 @@
 __pycache__/
 *.out
 *.o
-residual_forward
 weights/
-dev/cuda/crossentropy_softmax_backward
-encoder_forward
 llmc/gpt
 llmc/test_gpt
 gpt_test*.bin
 gpt2_tokenizer.bin
 dev/data/*/
 log*/
+
+# dev/cuda: ignore everything except sources
+dev/cuda/*
+!dev/cuda/*.cu
+!dev/cuda/*.h
+!dev/cuda/*.c
+!dev/cuda/*.cpp
+!dev/cuda/*.py
+!dev/cuda/Makefile
