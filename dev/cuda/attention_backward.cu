@@ -20,6 +20,10 @@ OMP_NUM_THREADS=8 ./attention_backward 2
 
 version 3 is version 2 with a warp per row softmax backward (coalesced reads, warp reduce)
 OMP_NUM_THREADS=8 ./attention_backward 3
+
+version 4 is flash backward: recomputes att from q, k and the forward's lse (B,NH,T), no (T,T) matrix, no atomics
+D = rowsum(dout * out), dpreatt = att * (datt - D); key-major kernel for dk/dv, query-major kernel for dq
+OMP_NUM_THREADS=8 ./attention_backward 4
 */
 
 #include <stdio.h>
@@ -33,7 +37,7 @@ OMP_NUM_THREADS=8 ./attention_backward 3
 // ----------------------------------------------------------------------------
 // CPU code reference
 
-void attention_forward_cpu(float* out, float* att, const float* inp, int B, int T, int C, int NH) {
+void attention_forward_cpu(float* out, float* att, float* lse, const float* inp, int B, int T, int C, int NH) {
     int C3 = C * 3;
     int hs = C / NH;
     float scale = 1.0f / sqrtf(hs);
@@ -58,6 +62,7 @@ void attention_forward_cpu(float* out, float* att, const float* inp, int B, int 
                     expsum += e;
                     att_bth[t2] = e;
                 }
+                lse[b * NH * T + h * T + t] = maxval + logf(expsum); // flash backward recomputes att from this
                 for (int t2 = 0; t2 < T; t2++) {
                     att_bth[t2] = (t2 <= t) ? att_bth[t2] / expsum : 0.0f;
                 }
@@ -250,15 +255,177 @@ __global__ void softmax_backward_kernel2(float* dpreatt, const float* datt, cons
 }
 
 // ----------------------------------------------------------------------------
+// GPU kernels: version 4 (flash)
+
+#define HS_C 64      // head size, compile time
+#define KV_TILE 64   // keys per block in the dk/dv kernel (thread per key)
+#define Q_ROWS 16    // query rows staged in smem per step of the dk/dv kernel
+#define Q_TILE 64    // queries per block in the dq kernel (thread per query)
+#define K_ROWS 32    // key rows staged in smem per step of the dq kernel
+
+// D[b,h,t] = dout . out = rowsum(att * datt), warp per row
+__global__ void flash_D_kernel(float* D, const float* dout, const float* out, int B, int T, int NH) {
+    int lane = threadIdx.x % 32;
+    int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32; // over (b,h,t)
+    if (r >= B * NH * T) return;
+    int t = r % T;
+    int h = (r / T) % NH;
+    int b = r / (T * NH);
+    size_t off = ((size_t)b * T + t) * NH * HS_C + h * HS_C;
+    float s = 0.0f;
+    for (int d = lane; d < HS_C; d += 32) { s += dout[off + d] * out[off + d]; }
+    for (int offset = 16; offset > 0; offset /= 2) { s += __shfl_xor_sync(0xFFFFFFFF, s, offset); }
+    if (lane == 0) { D[r] = s; }
+}
+
+// dk, dv: block = KV_TILE keys of one (b,h), thread per key; k, v in registers, dk, dv accumulate in smem.
+// queries t >= k_start (causal) stream through smem Q_ROWS at a time.
+__global__ void flash_dkdv_kernel(float* dinp, const float* dout, const float* inp, const float* lse, const float* D,
+                                  int B, int T, int NH) {
+    __shared__ float dk_s[KV_TILE][HS_C + 1]; // +1: thread i walks row i, avoids bank conflicts
+    __shared__ float dv_s[KV_TILE][HS_C + 1];
+    __shared__ float q_s[Q_ROWS][HS_C];       // broadcast reads, no pad needed
+    __shared__ float do_s[Q_ROWS][HS_C];
+    __shared__ float lse_s[Q_ROWS];
+    __shared__ float D_s[Q_ROWS];
+    int C = NH * HS_C;
+    int C3 = 3 * C;
+    int b = blockIdx.y / NH;
+    int h = blockIdx.y % NH;
+    int k_start = blockIdx.x * KV_TILE;
+    int t2 = k_start + threadIdx.x; // this thread's key
+    float scale = rsqrtf((float)HS_C);
+    const float* base = inp + (size_t)b * T * C3 + h * HS_C;
+
+    float k[HS_C];
+    float v[HS_C];
+    for (int d = 0; d < HS_C; d++) {
+        bool ok = t2 < T;
+        k[d] = ok ? base[(size_t)t2 * C3 + C + d] * scale : 0.0f; // pre-scaled
+        v[d] = ok ? base[(size_t)t2 * C3 + 2 * C + d] : 0.0f;
+        dk_s[threadIdx.x][d] = 0.0f;
+        dv_s[threadIdx.x][d] = 0.0f;
+    }
+
+    for (int q0 = k_start; q0 < T; q0 += Q_ROWS) {
+        __syncthreads(); // previous tile fully consumed
+        for (int i = threadIdx.x; i < Q_ROWS * HS_C; i += blockDim.x) {
+            int r = i / HS_C;
+            int d = i % HS_C;
+            int t = q0 + r;
+            bool ok = t < T;
+            q_s[r][d] = ok ? base[(size_t)t * C3 + d] : 0.0f;
+            do_s[r][d] = ok ? dout[((size_t)b * T + t) * C + h * HS_C + d] : 0.0f;
+        }
+        if (threadIdx.x < Q_ROWS) {
+            int t = q0 + threadIdx.x;
+            lse_s[threadIdx.x] = (t < T) ? lse[((size_t)b * NH + h) * T + t] : 0.0f;
+            D_s[threadIdx.x] = (t < T) ? D[((size_t)b * NH + h) * T + t] : 0.0f;
+        }
+        __syncthreads();
+        if (t2 < T) {
+            for (int r = 0; r < Q_ROWS; r++) {
+                int t = q0 + r;
+                if (t >= T || t2 > t) continue; // causal: key after query
+                float s = 0.0f;
+                float dp = 0.0f;
+                for (int d = 0; d < HS_C; d++) {
+                    s += q_s[r][d] * k[d];
+                    dp += do_s[r][d] * v[d];
+                }
+                float p = expf(s - lse_s[r]);    // recomputed att[t][t2]
+                float ds = p * (dp - D_s[r]);    // dpreatt
+                for (int d = 0; d < HS_C; d++) {
+                    dv_s[threadIdx.x][d] += p * do_s[r][d];
+                    dk_s[threadIdx.x][d] += ds * q_s[r][d];
+                }
+            }
+        }
+    }
+    if (t2 < T) {
+        float* dk_out = dinp + ((size_t)b * T + t2) * C3 + C + h * HS_C;
+        float* dv_out = dinp + ((size_t)b * T + t2) * C3 + 2 * C + h * HS_C;
+        for (int d = 0; d < HS_C; d++) {
+            dk_out[d] = dk_s[threadIdx.x][d] * scale;
+            dv_out[d] = dv_s[threadIdx.x][d];
+        }
+    }
+}
+
+// dq: block = Q_TILE queries of one (b,h), thread per query; q, dq in registers, dout row in smem.
+// keys 0..last query of the block stream through smem K_ROWS at a time.
+__global__ void flash_dq_kernel(float* dinp, const float* dout, const float* inp, const float* lse, const float* D,
+                                int B, int T, int NH) {
+    __shared__ float do_s[Q_TILE][HS_C + 1];
+    __shared__ float k_s[K_ROWS][HS_C];
+    __shared__ float v_s[K_ROWS][HS_C];
+    int C = NH * HS_C;
+    int C3 = 3 * C;
+    int b = blockIdx.y / NH;
+    int h = blockIdx.y % NH;
+    int q_start = blockIdx.x * Q_TILE;
+    int t = q_start + threadIdx.x;
+    float scale = rsqrtf((float)HS_C);
+    const float* base = inp + (size_t)b * T * C3 + h * HS_C;
+
+    float q[HS_C];
+    float dq[HS_C];
+    for (int d = 0; d < HS_C; d++) {
+        bool ok = t < T;
+        q[d] = ok ? base[(size_t)t * C3 + d] * scale : 0.0f;
+        do_s[threadIdx.x][d] = ok ? dout[((size_t)b * T + t) * C + h * HS_C + d] : 0.0f;
+        dq[d] = 0.0f;
+    }
+    float my_lse = (t < T) ? lse[((size_t)b * NH + h) * T + t] : 0.0f;
+    float my_D = (t < T) ? D[((size_t)b * NH + h) * T + t] : 0.0f;
+
+    int k_end = min(T, q_start + Q_TILE); // causal: no key past the block's last query
+    for (int k0 = 0; k0 < k_end; k0 += K_ROWS) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < K_ROWS * HS_C; i += blockDim.x) {
+            int r = i / HS_C;
+            int d = i % HS_C;
+            int t2 = k0 + r;
+            bool ok = t2 < T;
+            k_s[r][d] = ok ? base[(size_t)t2 * C3 + C + d] : 0.0f;
+            v_s[r][d] = ok ? base[(size_t)t2 * C3 + 2 * C + d] : 0.0f;
+        }
+        __syncthreads();
+        if (t < T) {
+            for (int r = 0; r < K_ROWS; r++) {
+                int t2 = k0 + r;
+                if (t2 > t) break; // rest of the tile is masked too
+                float s = 0.0f;
+                float dp = 0.0f;
+                for (int d = 0; d < HS_C; d++) {
+                    s += q[d] * k_s[r][d];
+                    dp += do_s[threadIdx.x][d] * v_s[r][d];
+                }
+                float ds = expf(s - my_lse) * (dp - my_D);
+                for (int d = 0; d < HS_C; d++) { dq[d] += ds * k_s[r][d]; }
+            }
+        }
+    }
+    if (t < T) {
+        float* dq_out = dinp + ((size_t)b * T + t) * C3 + h * HS_C;
+        for (int d = 0; d < HS_C; d++) { dq_out[d] = dq[d] * scale; }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // kernel launchers
 
 // scratch buffers: qkvr (3*B*T*C), dout_p (B*T*C), dqkvr (3*B*T*C), datt, dpreatt (B*NH*T*T)
+// version 4 only reads out (B*T*C) and lse (B*NH*T) from forward, D (B*NH*T) is scratch
 struct Scratch {
     float* qkvr;
     float* dout_p;
     float* dqkvr;
     float* datt;
     float* dpreatt;
+    float* out;
+    float* lse;
+    float* D;
 };
 
 // cuBLAS products, per head; row-major (r,c) matrix == col-major (c,r), so each call computes the transpose
@@ -300,7 +467,19 @@ void attention_backward(int kernel_num, float* dinp, Scratch s, const float* dou
     float* dk = s.dqkvr + n;
     float* dv = s.dqkvr + 2 * n;
 
-    // layout changes shared by all versions
+    // flash: reads packed inp directly, writes every element of dinp, no permutes
+    if (kernel_num == 4) {
+        assert(hs == HS_C && block_size % 32 == 0); // block_size only used for the D kernel
+        flash_D_kernel<<<ceil_div(BH * T * 32, block_size), block_size>>>(s.D, dout, s.out, B, T, NH);
+        cudaCheck(cudaGetLastError());
+        flash_dkdv_kernel<<<dim3(ceil_div(T, KV_TILE), BH), KV_TILE>>>(dinp, dout, inp, s.lse, s.D, B, T, NH);
+        cudaCheck(cudaGetLastError());
+        flash_dq_kernel<<<dim3(ceil_div(T, Q_TILE), BH), Q_TILE>>>(dinp, dout, inp, s.lse, s.D, B, T, NH);
+        cudaCheck(cudaGetLastError());
+        return;
+    }
+
+    // layout changes shared by versions 1-3
     permute_kernel<<<ceil_div((int)n, block_size), block_size>>>(q, k, v, inp, B, T, NH, hs);
     permute_single_kernel<<<ceil_div((int)n, block_size), block_size>>>(s.dout_p, dout, B, T, NH, hs);
     cudaCheck(cudaGetLastError());
@@ -353,8 +532,9 @@ int main(int argc, char **argv) {
     float* out = (float*)malloc(n * sizeof(float));
     float* att = (float*)malloc(att_size * sizeof(float));
     float* dinp = (float*)malloc(3 * n * sizeof(float));
+    float* lse = (float*)malloc((size_t)B * NH * T * sizeof(float));
 
-    attention_forward_cpu(out, att, inp, B, T, C, NH);
+    attention_forward_cpu(out, att, lse, inp, B, T, C, NH);
     attention_backward_cpu(dinp, dout, inp, att, B, T, C, NH);
 
     float *d_inp, *d_dout, *d_att, *d_dinp;
@@ -368,9 +548,14 @@ int main(int argc, char **argv) {
     cudaCheck(cudaMalloc(&s.dqkvr, 3 * n * sizeof(float)));
     cudaCheck(cudaMalloc(&s.datt, att_size * sizeof(float)));
     cudaCheck(cudaMalloc(&s.dpreatt, att_size * sizeof(float)));
+    cudaCheck(cudaMalloc(&s.out, n * sizeof(float)));
+    cudaCheck(cudaMalloc(&s.lse, (size_t)B * NH * T * sizeof(float)));
+    cudaCheck(cudaMalloc(&s.D, (size_t)B * NH * T * sizeof(float)));
     cudaCheck(cudaMemcpy(d_inp, inp, 3 * n * sizeof(float), cudaMemcpyHostToDevice));
     cudaCheck(cudaMemcpy(d_dout, dout, n * sizeof(float), cudaMemcpyHostToDevice));
     cudaCheck(cudaMemcpy(d_att, att, att_size * sizeof(float), cudaMemcpyHostToDevice));
+    cudaCheck(cudaMemcpy(s.out, out, n * sizeof(float), cudaMemcpyHostToDevice));
+    cudaCheck(cudaMemcpy(s.lse, lse, (size_t)B * NH * T * sizeof(float), cudaMemcpyHostToDevice));
 
     int kernel_num = 3;
     if (argc > 1) {
@@ -397,9 +582,10 @@ int main(int argc, char **argv) {
         printf("block_size %4d | time %.4f ms\n", block_size, elapsed_time);
     }
 
-    free(inp); free(dout); free(out); free(att); free(dinp);
+    free(inp); free(dout); free(out); free(att); free(dinp); free(lse);
     cudaCheck(cudaFree(d_inp)); cudaCheck(cudaFree(d_dout)); cudaCheck(cudaFree(d_att)); cudaCheck(cudaFree(d_dinp));
     cudaCheck(cudaFree(s.qkvr)); cudaCheck(cudaFree(s.dout_p)); cudaCheck(cudaFree(s.dqkvr));
     cudaCheck(cudaFree(s.datt)); cudaCheck(cudaFree(s.dpreatt));
+    cudaCheck(cudaFree(s.out)); cudaCheck(cudaFree(s.lse)); cudaCheck(cudaFree(s.D));
     return 0;
 }
