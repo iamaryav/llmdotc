@@ -11,54 +11,22 @@ Kenels & Inference in CUDA/Triton
 
 ---
 
-### Training kernels, forward only
+### Training kernels
 
-Dataflow order, each step unblocks the next layer in `gpt.py`. These double as inference building blocks (matmul, layernorm, attention forward are shared).
+Learning order, easiest first: elementwise -> reductions -> fused -> matmul -> attention -> multi-GPU. Each forward is followed by its backward.
 
-residual_forward.cu -> gelu_forward.cu -> gelu_backward.cu -> adamw.cu -> crossentropy_forward.cu -> crossentropy_softmax_backward.cu -> encoder_forward.cu -> encoder_backward.cu -> softmax_forward.cu -> layernorm_forward.cu -> layernorm_backward.cu -> matmul_backward_bias.cu -> matmul_forward.cu -> trimat_forward.cu -> matmul_backward.cu -> fused_residual_forward.cu -> classifier_fused.cu -> global_norm.cu -> attention_forward.cu -> sampler.cu -> kv_cache_append.cu -> attention_prefill.cu -> attention_decode.cu -> attention_backward.cu -> permute.cu -> nccl_all_reduce.cu
-
-- [ ] encoder_forward.cu
-- [ ] layernorm_forward.cu
-- [ ] matmul_forward.cu
-- [x] softmax_forward.cu
-- [ ] attention_forward.cu
-- [ ] trimat_forward.cu
-- [x] crossentropy_forward.cu
-- [x] residual_forward.cu
-- [x] gelu_forward.cu
-
-
-
-### Lower priority / optional (training-specific, not inference-relevant)
-
-**Backward pass** (reverse dataflow order):
-
-- [x] crossentropy_softmax_backward.cu
-- [ ] attention_backward.cu
-- [ ] matmul_backward.cu
-- [ ] matmul_backward_bias.cu
-- [ ] layernorm_backward.cu
-- [ ] encoder_backward.cu
-- [x] gelu_backward.cu
-
-**Optimizer / distributed:**
-
-- [x] adamw.cu
-- [ ] global_norm.cu
-- [ ] nccl_all_reduce.cu
-
-**Fused training kernels:**
-
-- [ ] fused_residual_forward.cu
-- [ ] classifier_fused.cu
-- [ ] permute.cu
+residual_forward -> gelu_forward -> gelu_backward -> relu_glu_forward -> relu_glu_backward -> rope_forward -> rope_backward -> adamw -> crossentropy_forward -> crossentropy_softmax_backward -> encoder_forward -> encoder_backward -> softmax_forward -> rmsnorm_forward -> rmsnorm_backward -> layernorm_forward -> layernorm_backward -> global_norm -> matmul_backward_bias -> fused_residual_forward -> classifier_fused -> matmul_forward -> matmul_backward -> permute -> trimat_forward -> attention_forward -> attention_backward -> gqa_attention_forward -> gqa_attention_backward -> nccl_all_reduce
 
 ---
 
-#### Core inference path
-Play with the os-models and their weights
-Inference, mechinterp
-Inference Engineering Book
+### Inference kernels
+
+kv_cache_append -> attention_prefill -> attention_decode -> sampler
+
+- Play with the os-models and their weights
+- Inference Engine
+- Inference, mechinterp
+- Inference Engineering Book
 - Quantization
 - Speculative Decoding
 - caching (prefill + decoding)

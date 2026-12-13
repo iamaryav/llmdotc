@@ -18,6 +18,12 @@ OMP_NUM_THREADS=8 ./attention_forward 3
 
 version 4 is version 3 with a triangular q@k^T kernel (skips masked tiles) and scale folded into exp2 in softmax
 OMP_NUM_THREADS=8 ./attention_forward 4
+
+version 5 is FlashAttention-1 (Dao et al. 2022, Algorithm 1): block per (b,h), outer loop over K/V tiles,
+inner loop over Q tiles; O, m, l live in global memory and are re-read, rescaled and re-written for every tile pair.
+Compare with version 2 (FlashAttention-2 loop order): Q tile outer, O in registers, normalized once at the end,
+and parallel over query tiles as well as (b,h).
+OMP_NUM_THREADS=8 ./attention_forward 5
 */
 
 #include <stdio.h>
@@ -342,6 +348,82 @@ __global__ void trimat_kernel(float* preatt, const float* q, const float* k, int
     }
 }
 
+// v5: FlashAttention-1 (Algorithm 1 of the paper). block per (b,h), thread per query row of the current Q tile.
+// outer loop: K/V tile j staged in smem once; inner loop: every Q tile i that can see it (causal).
+// per (i, j): load q, O, m, l from global, tile max m~, P = exp(S - m~), l~ = rowsum(P),
+// m_new = max(m, m~), l_new = e^(m - m_new) l + e^(m~ - m_new) l~,
+// O = (e^(m - m_new) l O + e^(m~ - m_new) P V) / l_new, write O, m_new, l_new back.
+#define FA1_BR 64  // queries per Q tile (one thread each)
+#define FA1_BC 32  // keys per K/V tile
+__global__ void attention_forward_kernel5(float* out, float* m_buf, float* l_buf, const float* inp, int B, int T, int C, int NH) {
+    __shared__ float k_s[FA1_BC][FA_HS];
+    __shared__ float v_s[FA1_BC][FA_HS];
+    __shared__ float p_s[FA1_BR][FA1_BC + 1]; // P of this tile pair, row per thread, +1 pad avoids bank conflicts
+    int bh = blockIdx.x;
+    int b = bh / NH;
+    int h = bh % NH;
+    int C3 = C * 3;
+    const float* base = inp + (size_t)b * T * C3 + h * FA_HS;
+    float* m_bh = m_buf + (size_t)bh * T;
+    float* l_bh = l_buf + (size_t)bh * T;
+    float scale = rsqrtf((float)FA_HS);
+
+    // O = 0, m = -inf, l = 0 in global memory (Algorithm 1, line 2)
+    for (int t = threadIdx.x; t < T; t += blockDim.x) {
+        float* o = out + ((size_t)b * T + t) * C + h * FA_HS;
+        for (int d = 0; d < FA_HS; d++) { o[d] = 0.0f; }
+        m_bh[t] = -FLT_MAX;
+        l_bh[t] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int k0 = 0; k0 < T; k0 += FA1_BC) {
+        // load K_j, V_j once per outer step: one key row per iteration, threads over d (coalesced)
+        for (int r = 0; r < FA1_BC; r++) {
+            int t2 = k0 + r;
+            k_s[r][threadIdx.x] = (t2 < T) ? base[(size_t)t2 * C3 + C + threadIdx.x] : 0.0f;
+            v_s[r][threadIdx.x] = (t2 < T) ? base[(size_t)t2 * C3 + 2 * C + threadIdx.x] : 0.0f;
+        }
+        __syncthreads();
+        // causal: Q tiles that end before k0 see none of these keys
+        for (int q0 = (k0 / FA1_BR) * FA1_BR; q0 < T; q0 += FA1_BR) {
+            int t = q0 + threadIdx.x;
+            int j_end = min(FA1_BC, t - k0 + 1); // keys <= t in this tile
+            if (t >= T || j_end <= 0) continue;
+            // Q_i re-read from global for every K/V tile (FA1 traffic: O, m, l too)
+            float q[FA_HS];
+            for (int d = 0; d < FA_HS; d++) { q[d] = base[(size_t)t * C3 + d] * scale; }
+            float m_tile = -FLT_MAX;
+            for (int j = 0; j < j_end; j++) {
+                float s = 0.0f;
+                for (int d = 0; d < FA_HS; d++) { s += q[d] * k_s[j][d]; }
+                p_s[threadIdx.x][j] = s;
+                m_tile = fmaxf(m_tile, s);
+            }
+            float l_tile = 0.0f;
+            for (int j = 0; j < j_end; j++) {
+                float e = expf(p_s[threadIdx.x][j] - m_tile);
+                p_s[threadIdx.x][j] = e;
+                l_tile += e;
+            }
+            float m_old = m_bh[t];
+            float m_new = fmaxf(m_old, m_tile);
+            float w_old = expf(m_old - m_new) * l_bh[t]; // weight of the old (normalized) O
+            float w_tile = expf(m_tile - m_new);
+            float l_new = w_old + w_tile * l_tile;
+            float* o = out + ((size_t)b * T + t) * C + h * FA_HS;
+            for (int d = 0; d < FA_HS; d++) {
+                float pv = 0.0f;
+                for (int j = 0; j < j_end; j++) { pv += p_s[threadIdx.x][j] * v_s[j][d]; }
+                o[d] = (w_old * o[d] + w_tile * pv) / l_new; // O normalized and written back every step
+            }
+            m_bh[t] = m_new;
+            l_bh[t] = l_new;
+        }
+        __syncthreads(); // K/V tile fully consumed before the next load
+    }
+}
+
 // ----------------------------------------------------------------------------
 // kernel launchers
 
@@ -425,6 +507,16 @@ void attention_forward4(float* out, float* preatt, float* att, float* qkvr, floa
 }
 
 // kernel version dispatch
+void attention_forward5(float* out, float* preatt, float* att, float* qkvr, float* vaccum, const float* inp,
+                        int B, int T, int C, int NH, int block_size) {
+    // block_size unused: block is FA1_BR threads; preatt reused as m, l scratch (B,NH,T) each, att not produced
+    assert(C / NH == FA_HS && FA1_BR == FA_HS); // the K/V load maps threads to d
+    float* m_buf = preatt;
+    float* l_buf = preatt + (size_t)B * NH * T;
+    attention_forward_kernel5<<<B * NH, FA1_BR>>>(out, m_buf, l_buf, inp, B, T, C, NH);
+    cudaCheck(cudaGetLastError());
+}
+
 void attention_forward(int kernel_num, float* out, float* preatt, float* att, float* qkvr, float* vaccum,
                        const float* inp, int B, int T, int C, int NH, int block_size) {
     switch (kernel_num) {
@@ -432,6 +524,7 @@ void attention_forward(int kernel_num, float* out, float* preatt, float* att, fl
         case 2: attention_forward2(out, preatt, att, qkvr, vaccum, inp, B, T, C, NH, block_size); break;
         case 3: attention_forward3(out, preatt, att, qkvr, vaccum, inp, B, T, C, NH, block_size); break;
         case 4: attention_forward4(out, preatt, att, qkvr, vaccum, inp, B, T, C, NH, block_size); break;
+        case 5: attention_forward5(out, preatt, att, qkvr, vaccum, inp, B, T, C, NH, block_size); break;
         default:
             printf("Invalid kernel number\n");
             exit(1);
@@ -477,8 +570,8 @@ int main(int argc, char **argv) {
         int block_size = block_sizes[j];
         printf("Checking block size %d.\n", block_size);
         attention_forward(kernel_num, d_out, d_preatt, d_att, d_qkvr, d_vaccum, d_inp, B, T, C, NH, block_size);
-        if (kernel_num != 2) {
-            // flash version never materializes att
+        if (kernel_num != 2 && kernel_num != 5) {
+            // flash versions never materialize att
             validate_result(d_att, att, "att", att_size, 1e-4f);
         }
         validate_result(d_out, out, "out", B * T * C, 1e-4f);
