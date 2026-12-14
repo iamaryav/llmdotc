@@ -56,10 +56,37 @@ void layernorm_forward_cpu(float* out, float* mean, float* rstd, const float* in
     }
 }
 
-// dinp = rstd * (dnorm - mean(dnorm) - norm * mean(dnorm * norm)), dnorm = weight * dout
 void layernorm_backward_cpu(float* dinp, float* dweight, float* dbias,
                             const float* dout, const float* inp, const float* weight, const float* mean, const float* rstd,
                             int B, int T, int C) {
+    // dinp = rstd * (dnorm - mean(dnorm) - norm * mean(dnorm * norm)), dnorm = weight * dout
+    // input -> B * T * C
+    // this operation is for each C
+    for (int b = 0; b < B; b++) {
+        for (int t = 0; t < T; t++) {
+            const float* dout_bt = dout + b * T * C + t * C;
+            const float* inp_bt = inp + b * T * C + t * C;
+            float* dinp_bt = dinp + b * T * C + t * C;
+            const float mean_bt = mean[b * T + t];
+            const float rstd_bt = rstd[b * T + t];
+
+            // first: two reduce operations
+            float dnorm_mean = 0.0f;
+            float dnorm_norm_mean = 0.0f;
+            for (int i = 0; i < C; i++) {
+                float norm_bti = (inp_bt[i] * mean_bt[i]) * rstd_bt;
+                float dnorm_i = weight[i] * dout_bt[i];
+                dnorm_mean += dnorm_i;
+                dnorm_norm_mean += norm_bti * dnorm_i;
+            }
+            dnorm_mean = dnorm_mean / C;
+            dnorm_norm_mean = dnorm_norm_mean / C;
+
+            // iterate again to acculate the gradients
+
+        }
+    }
+     
 
 }
 
