@@ -3,6 +3,7 @@ Kernels for layernorm backward pass, written by hand (bodies left empty to fill 
 
 Compile example:
 nvcc -O3 --use_fast_math -lcublas -lcublasLt layernorm_backward_manual.cu -o layernorm_backward_manual
+add -DENABLE_BF16 or -DENABLE_FP16 for 16-bit tensors (accumulation stays fp32)
 
 version 1 is naive port from CPU code: thread per row, atomicAdd for dweight/dbias
 ./layernorm_backward_manual 1
@@ -23,9 +24,11 @@ version 5 is version 4 with 128-bit vectorized loads/stores
 #include <stdio.h>
 #include <stdlib.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <assert.h>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+// #define ENABLE_BF16
 #include "common.h"
 
 namespace cg = cooperative_groups;
@@ -97,7 +100,7 @@ void layernorm_backward_cpu(float* dinp, float* dweight, float* dbias,
                 dval -= dnorm_mean; // term 2
                 dval -= norm_bti * dnorm_norm_mean; // term 3
                 dval *= rstd_bt; // final scale
-                dinp_bt[i] = dval;
+                dinp_bt[i] += dval;
             }
 
         }
@@ -108,43 +111,45 @@ void layernorm_backward_cpu(float* dinp, float* dweight, float* dbias,
 
 // ----------------------------------------------------------------------------
 // GPU kernels
+// activations/weights are floatX, mean/rstd and all accumulation stay fp32
 
-// kernel 1: thread per row, same math as CPU, atomics on shared dweight/dbias
-__global__ void layernorm_backward_kernel1(float* dinp, float* dweight, float* dbias,
-                                           const float* dout, const float* inp, const float* weight,
+// kernel 1: thread per row, same math as CPU, atomics into fp32 dweight/dbias accumulators
+// kernels 1-3 get fp32 dweight/dbias pointers into scratch; launcher zeroes them and calls reduce_partials_kernel(..., 1, C)
+__global__ void layernorm_backward_kernel1(floatX* dinp, float* dweight, float* dbias,
+                                           const floatX* dout, const floatX* inp, const floatX* weight,
                                            const float* mean, const float* rstd, int N, int C) {
 
 }
 
 // kernel 2: warp per row, lanes stride over C, warp reduce for the two means
-__global__ void layernorm_backward_kernel2(float* dinp, float* dweight, float* dbias,
-                                           const float* dout, const float* inp, const float* weight,
+__global__ void layernorm_backward_kernel2(floatX* dinp, float* dweight, float* dbias,
+                                           const floatX* dout, const floatX* inp, const floatX* weight,
                                            const float* mean, const float* rstd, int N, int C) {
 
 }
 
 // kernel 3: warp per row, block accumulates dweight/dbias in smem, flushes with one atomic per channel
-__global__ void layernorm_backward_kernel3(float* dinp, float* dweight, float* dbias,
-                                           const float* dout, const float* inp, const float* weight,
+__global__ void layernorm_backward_kernel3(floatX* dinp, float* dweight, float* dbias,
+                                           const floatX* dout, const floatX* inp, const floatX* weight,
                                            const float* mean, const float* rstd, int N, int C) {
 
 }
 
 // kernel 4 (part 1): like 3, but each block writes its partial dweight/dbias to scratch[block][2C]
-__global__ void layernorm_backward_kernel4(float* dinp, float* scratch,
-                                           const float* dout, const float* inp, const float* weight,
+__global__ void layernorm_backward_kernel4(floatX* dinp, float* scratch,
+                                           const floatX* dout, const floatX* inp, const floatX* weight,
                                            const float* mean, const float* rstd, int N, int C) {
 
 }
 
-// kernel 4 (part 2): thread per channel sums the per-block partials in fixed order
-__global__ void reduce_partials_kernel(float* dweight, float* dbias, const float* scratch, int num_blocks, int C) {
+// kernel 4 (part 2): thread per channel sums the fp32 partials in fixed order, single cast to floatX
+__global__ void reduce_partials_kernel(floatX* dweight, floatX* dbias, const float* scratch, int num_blocks, int C) {
 
 }
 
-// kernel 5: kernel 4 with f128 loads (4 floats per lane), C must be divisible by 4*32
-__global__ void layernorm_backward_kernel5(float* dinp, float* scratch,
-                                           const float* dout, const float* inp, const float* weight,
+// kernel 5: kernel 4 with x128 loads (16 bytes per lane: 4 fp32 or 8 bf16/fp16), C must be divisible by 32*x128::size
+__global__ void layernorm_backward_kernel5(floatX* dinp, float* scratch,
+                                           const floatX* dout, const floatX* inp, const floatX* weight,
                                            const float* mean, const float* rstd, int N, int C) {
 
 }
@@ -152,40 +157,40 @@ __global__ void layernorm_backward_kernel5(float* dinp, float* scratch,
 // ----------------------------------------------------------------------------
 // kernel launchers
 
-void layernorm_backward1(float* dinp, float* dweight, float* dbias, float* scratch,
-                         const float* dout, const float* inp, const float* weight, const float* mean, const float* rstd,
+void layernorm_backward1(floatX* dinp, floatX* dweight, floatX* dbias, float* scratch,
+                         const floatX* dout, const floatX* inp, const floatX* weight, const float* mean, const float* rstd,
                          int B, int T, int C, const int block_size) {
 
 }
 
-void layernorm_backward2(float* dinp, float* dweight, float* dbias, float* scratch,
-                         const float* dout, const float* inp, const float* weight, const float* mean, const float* rstd,
+void layernorm_backward2(floatX* dinp, floatX* dweight, floatX* dbias, float* scratch,
+                         const floatX* dout, const floatX* inp, const floatX* weight, const float* mean, const float* rstd,
                          int B, int T, int C, const int block_size) {
 
 }
 
-void layernorm_backward3(float* dinp, float* dweight, float* dbias, float* scratch,
-                         const float* dout, const float* inp, const float* weight, const float* mean, const float* rstd,
+void layernorm_backward3(floatX* dinp, floatX* dweight, floatX* dbias, float* scratch,
+                         const floatX* dout, const floatX* inp, const floatX* weight, const float* mean, const float* rstd,
                          int B, int T, int C, const int block_size) {
 
 }
 
-void layernorm_backward4(float* dinp, float* dweight, float* dbias, float* scratch,
-                         const float* dout, const float* inp, const float* weight, const float* mean, const float* rstd,
+void layernorm_backward4(floatX* dinp, floatX* dweight, floatX* dbias, float* scratch,
+                         const floatX* dout, const floatX* inp, const floatX* weight, const float* mean, const float* rstd,
                          int B, int T, int C, const int block_size) {
 
 }
 
-void layernorm_backward5(float* dinp, float* dweight, float* dbias, float* scratch,
-                         const float* dout, const float* inp, const float* weight, const float* mean, const float* rstd,
+void layernorm_backward5(floatX* dinp, floatX* dweight, floatX* dbias, float* scratch,
+                         const floatX* dout, const floatX* inp, const floatX* weight, const float* mean, const float* rstd,
                          int B, int T, int C, const int block_size) {
 
 }
 
 // kernel version dispatch
 void layernorm_backward(int kernel_num,
-                        float* dinp, float* dweight, float* dbias, float* scratch,
-                        const float* dout, const float* inp, const float* weight, const float* mean, const float* rstd,
+                        floatX* dinp, floatX* dweight, floatX* dbias, float* scratch,
+                        const floatX* dout, const floatX* inp, const floatX* weight, const float* mean, const float* rstd,
                         int B, int T, int C, const int block_size) {
     switch (kernel_num) {
         case 1:
@@ -240,21 +245,31 @@ int main(int argc, char **argv) {
     }
     printf("Using kernel %d\n", kernel_num);
 
-    float *d_dinp, *d_dweight, *d_dbias, *d_scratch, *d_dout, *d_inp, *d_weight, *d_mean, *d_rstd;
-    cudaCheck(cudaMalloc(&d_dinp, B * T * C * sizeof(float)));
-    cudaCheck(cudaMalloc(&d_dweight, C * sizeof(float)));
-    cudaCheck(cudaMalloc(&d_dbias, C * sizeof(float)));
+    // tensors in floatX, mean/rstd and scratch in fp32 (same split as llm.c)
+    floatX *d_dinp, *d_dweight, *d_dbias, *d_dout, *d_inp, *d_weight;
+    float *d_scratch, *d_mean, *d_rstd;
+    cudaCheck(cudaMalloc(&d_dinp, B * T * C * sizeof(floatX)));
+    cudaCheck(cudaMalloc(&d_dweight, C * sizeof(floatX)));
+    cudaCheck(cudaMalloc(&d_dbias, C * sizeof(floatX)));
     cudaCheck(cudaMalloc(&d_scratch, cuda_num_SMs * 2 * 2 * C * sizeof(float))); // [grid][2C] partials
-    cudaCheck(cudaMalloc(&d_dout, B * T * C * sizeof(float)));
-    cudaCheck(cudaMalloc(&d_inp, B * T * C * sizeof(float)));
-    cudaCheck(cudaMalloc(&d_weight, C * sizeof(float)));
+    cudaCheck(cudaMalloc(&d_dout, B * T * C * sizeof(floatX)));
+    cudaCheck(cudaMalloc(&d_inp, B * T * C * sizeof(floatX)));
+    cudaCheck(cudaMalloc(&d_weight, C * sizeof(floatX)));
     cudaCheck(cudaMalloc(&d_mean, B * T * sizeof(float)));
     cudaCheck(cudaMalloc(&d_rstd, B * T * sizeof(float)));
-    cudaCheck(cudaMemcpy(d_dout, dout, B * T * C * sizeof(float), cudaMemcpyHostToDevice));
-    cudaCheck(cudaMemcpy(d_inp, inp, B * T * C * sizeof(float), cudaMemcpyHostToDevice));
-    cudaCheck(cudaMemcpy(d_weight, weight, C * sizeof(float), cudaMemcpyHostToDevice));
+    cudaCheck(memcpy_convert(d_dout, dout, B * T * C));
+    cudaCheck(memcpy_convert(d_inp, inp, B * T * C));
+    cudaCheck(memcpy_convert(d_weight, weight, C));
     cudaCheck(cudaMemcpy(d_mean, mean, B * T * sizeof(float), cudaMemcpyHostToDevice));
     cudaCheck(cudaMemcpy(d_rstd, rstd, B * T * sizeof(float), cudaMemcpyHostToDevice));
+
+#if !defined(ENABLE_BF16) && !defined(ENABLE_FP16)
+    float tol_dinp = 1e-3f;
+    float tol_dparams = 5e-3f; // sums over B*T rows, order differs from CPU
+#else
+    float tol_dinp = 1e-2f;    // inputs are rounded to 16 bits before the GPU sees them
+    float tol_dparams = 5e-1f; // rounding error of 8192 rows of 16-bit inputs adds up in the sum
+#endif
 
     int block_sizes[] = {32, 64, 128, 256, 512, 1024};
 
@@ -262,13 +277,13 @@ int main(int argc, char **argv) {
         int block_size = block_sizes[j];
         printf("Checking block size %d.\n", block_size);
         // grads accumulate, so zero them before each check
-        cudaCheck(cudaMemset(d_dinp, 0, B * T * C * sizeof(float)));
-        cudaCheck(cudaMemset(d_dweight, 0, C * sizeof(float)));
-        cudaCheck(cudaMemset(d_dbias, 0, C * sizeof(float)));
+        cudaCheck(cudaMemset(d_dinp, 0, B * T * C * sizeof(floatX)));
+        cudaCheck(cudaMemset(d_dweight, 0, C * sizeof(floatX)));
+        cudaCheck(cudaMemset(d_dbias, 0, C * sizeof(floatX)));
         layernorm_backward(kernel_num, d_dinp, d_dweight, d_dbias, d_scratch, d_dout, d_inp, d_weight, d_mean, d_rstd, B, T, C, block_size);
-        validate_result(d_dinp, dinp, "dinp", B * T * C, 1e-3f);
-        validate_result(d_dweight, dweight, "dweight", C, 5e-3f); // sums over B*T rows, order differs from CPU
-        validate_result(d_dbias, dbias, "dbias", C, 5e-3f);
+        validate_result(d_dinp, dinp, "dinp", B * T * C, tol_dinp);
+        validate_result(d_dweight, dweight, "dweight", C, tol_dparams);
+        validate_result(d_dbias, dbias, "dbias", C, tol_dparams);
     }
 
     printf("All results match. Starting benchmarks.\n\n");
@@ -280,7 +295,7 @@ int main(int argc, char **argv) {
                                               d_dinp, d_dweight, d_dbias, d_scratch, d_dout, d_inp, d_weight, d_mean, d_rstd,
                                               B, T, C, block_size);
         // napkin math: read dout, inp, dinp + write dinp
-        long memory_ops = (4L * B * T * C) * 4;
+        long memory_ops = (4L * B * T * C) * sizeof(floatX);
         float memory_bandwidth = memory_ops / elapsed_time / 1e6;
         printf("block_size %4d | time %.4f ms | bandwidth %.2f GB/s\n", block_size, elapsed_time, memory_bandwidth);
     }
